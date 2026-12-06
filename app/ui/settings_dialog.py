@@ -110,14 +110,45 @@ class SettingsDialog(QDialog):
         tip.setWordWrap(True)
         root.addWidget(tip)
 
+        # ---- 机台截图目录 ----
+        root.addWidget(QLabel("机台截图目录（反馈报错时一键抓取最近截图用）："))
+        shot_row = QHBoxLayout()
+        self.shot_dir_edit = QLineEdit()
+        self.shot_dir_edit.setPlaceholderText(
+            r"例如：\\服务器\share\MachineShots  或  D:\机台截图")
+        self.shot_dir_edit.setText(str(cfg.data.get("machine_shot_dir") or ""))
+        shot_row.addWidget(self.shot_dir_edit, 1)
+        shot_browse = QPushButton("更改…")
+        shot_browse.clicked.connect(self._browse_shot_dir)
+        shot_check = QPushButton("检查")
+        shot_check.setToolTip("检查目录是否可读，并显示最近可用的截图日期")
+        shot_check.clicked.connect(self._check_shot_dir)
+        shot_row.addWidget(shot_browse)
+        shot_row.addWidget(shot_check)
+        root.addLayout(shot_row)
+
+        self.shot_status = QLabel("")
+        self.shot_status.setObjectName("Muted")
+        self.shot_status.setWordWrap(True)
+        root.addWidget(self.shot_status)
+
+        shot_tip = QLabel(
+            "· 机台截图后自动保存到这个文件夹即可，软件按“日期子文件夹 / 文件名日期 / 修改时间”\n"
+            "  自动判断日期，抓取时取最近的几张（当天不足会自动往前补齐）。\n"
+            "· 留空表示不启用抓取，线上人员仍可粘贴截图或从文件夹选图。")
+        shot_tip.setObjectName("Muted")
+        shot_tip.setWordWrap(True)
+        root.addWidget(shot_tip)
+
         # ---- PPT 清晰度 ----
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("PPT 转图片的清晰度（宽度像素）："))
         self.width_spin = QSpinBox()
         self.width_spin.setRange(720, 2560)
         self.width_spin.setSingleStep(160)
-        self.width_spin.setValue(int(cfg.data.get("ppt_width", 1440) or 1440))
-        self.width_spin.setToolTip("数值越大越清晰，图片占用空间也越大。常规 1440 即可。")
+        self.width_spin.setValue(int(cfg.data.get("ppt_width", 2560) or 2560))
+        self.width_spin.setToolTip("默认 2560（最高，SOP 截图放大也清晰）。"
+                                   "调低可减小图片体积，弱配置电脑转换更快。")
         row2.addWidget(self.width_spin)
         row2.addStretch(1)
         root.addLayout(row2)
@@ -144,6 +175,12 @@ class SettingsDialog(QDialog):
         about.setObjectName("Muted")
         root.addWidget(about)
 
+        # ---- 签名（最下方一行） ----
+        sign = QLabel("无论以何种方式帮助他人，你都在帮助这个世界")
+        sign.setObjectName("Signature")
+        sign.setAlignment(Qt.AlignCenter)
+        root.addWidget(sign)
+
         bb = QDialogButtonBox()
         save = bb.addButton("保存", QDialogButtonBox.AcceptRole)
         save.setObjectName("Primary")
@@ -162,6 +199,33 @@ class SettingsDialog(QDialog):
             os.startfile(self.dir_edit.text())
         except OSError as e:
             QMessageBox.warning(self, "打开失败", f"无法打开文件夹：\n{e}")
+
+    def _browse_shot_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(
+            self, "选择机台截图目录", self.shot_dir_edit.text())
+        if d:
+            self.shot_dir_edit.setText(d)
+
+    def _check_shot_dir(self) -> None:
+        """检查目录可读性与最近可用截图日期（不复制任何文件）。"""
+        from app.machineshots import latest_date
+        text = self.shot_dir_edit.text().strip()
+        if not text:
+            self.shot_status.setStyleSheet("color:#b25e09;")
+            self.shot_status.setText("未设置机台截图目录（抓取按钮会提示联系工程师）。")
+            return
+        folder = Path(text)
+        if not folder.is_dir():
+            self.shot_status.setStyleSheet("color:#c62828;")
+            self.shot_status.setText(f"目录不存在或不可访问：{folder}")
+            return
+        day = latest_date(folder)
+        if day is None:
+            self.shot_status.setStyleSheet("color:#b25e09;")
+            self.shot_status.setText("目录可读，但没找到图片（png/jpg/bmp/gif/webp）。")
+        else:
+            self.shot_status.setStyleSheet("color:#1e7f4f;")
+            self.shot_status.setText(f"目录可读，最近一张截图属于 {day:%Y-%m-%d}。")
 
     def _backup(self) -> None:
         dest = QFileDialog.getExistingDirectory(self, "选择备份保存位置")
@@ -192,6 +256,7 @@ class SettingsDialog(QDialog):
         new_dir = self.dir_edit.text().strip()
         old_dir = str(self.store.data_dir)
         self.cfg.data["ppt_width"] = self.width_spin.value()
+        self.cfg.data["machine_shot_dir"] = self.shot_dir_edit.text().strip()
         if new_dir and new_dir != old_dir:
             self.cfg.data["data_dir"] = new_dir
             self.data_dir_changed = True

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QButtonGroup, QDialog, QFrame, QHBoxLayout,
                                QLabel, QMainWindow, QPushButton,
@@ -89,7 +89,7 @@ class MainWindow(QMainWindow):
 
         # ---- 页面 ----
         self.stack = QStackedWidget()
-        self.search_page = SearchPage(self.store)
+        self.search_page = SearchPage(self.store, self.cfg)
         self.library_page = LibraryPage(self.store, self.cfg)
         self.feedback_page = FeedbackPage(self.store)
         self.searchlog_page = SearchLogPage(self.store)
@@ -119,6 +119,10 @@ class MainWindow(QMainWindow):
         self.author_label.setStyleSheet(
             "color:#9aa7ba; font-size:12px; padding:0 10px 2px 0; background:transparent;")
         self.statusBar().addPermanentWidget(self.author_label)
+
+        # 启动后台做一次月度归档（换月后把所有历史月份落成 Excel 可打开的 CSV）。
+        # 放在 2 秒后：先把界面显示出来，扫描再慢也不影响打开速度。
+        QTimer.singleShot(1500, self.searchlog_page.start_archive)
 
     # ---------- 页面切换 ----------
     def _reload_store(self) -> None:
@@ -151,7 +155,8 @@ class MainWindow(QMainWindow):
             btn.setChecked(page_idx == cur)
 
     def show_page(self, index: int) -> None:
-        """index: 0查找 1库 2反馈 3搜索记录。SOP 库需密码解锁，离开即重新上锁。"""
+        """index: 0 查找 / 1 SOP库 / 2 反馈记录 / 3 搜索记录 / 4 烽火台。
+        SOP 库需密码解锁，离开即重新上锁。"""
         if index == 1 and not self._library_unlocked:
             if not self._ask_library_password():
                 self._sync_nav_selection()
@@ -169,6 +174,8 @@ class MainWindow(QMainWindow):
         widget = self.stack.widget(index)
         if hasattr(widget, "refresh"):
             widget.refresh()
+        if index == 3:      # 进搜索记录页时顺手补一次归档（有未完成/待补的会立刻处理）
+            self.searchlog_page.start_archive()
 
     def nav_index(self) -> int:
         w = self.stack.currentWidget()

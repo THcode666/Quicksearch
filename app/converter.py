@@ -104,7 +104,7 @@ def _try_open_with(progid: str, ppt_path: Path):
     return None, None, f"{progid} 打开后页数为 0"
 
 
-def convert_ppt(ppt_path: Path, out_dir: Path, width: int = 1440,
+def convert_ppt(ppt_path: Path, out_dir: Path, width: int = 2560,
                 progress=None, cancel_flag=None) -> list[Path]:
     """把 PPT 每页导出为 PNG，返回按页序排列的文件列表。
 

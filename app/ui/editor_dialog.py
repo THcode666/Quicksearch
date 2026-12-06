@@ -375,7 +375,7 @@ class EditorDialog(QDialog):
             return
         out = Path(self._tmpdir) / f"conv_{new_id()}"
         out.mkdir(parents=True, exist_ok=True)
-        width = int(self.cfg.data.get("ppt_width", 1440) or 1440)
+        width = int(self.cfg.data.get("ppt_width", 2560) or 2560)
 
         self._worker = ConvertWorker(Path(path), out, width, self)
         files, canceled, err = self._wait_convert(
@@ -398,7 +398,7 @@ class EditorDialog(QDialog):
             return
         out = Path(self._tmpdir) / f"pdf_{new_id()}"
         out.mkdir(parents=True, exist_ok=True)
-        width = int(self.cfg.data.get("ppt_width", 1440) or 1440)
+        width = int(self.cfg.data.get("ppt_width", 2560) or 2560)
 
         self._worker = PdfConvertWorker(Path(path), out, width, self)
         files, canceled, err = self._wait_convert(

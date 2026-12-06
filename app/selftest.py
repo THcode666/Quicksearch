@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -235,6 +236,18 @@ def test_config() -> None:
         finally:
             del os.environ["QUICKSEARCH_DATA_DIR"]
         assert str(cfg2.resolve_data_dir()) == r"D:\共享\QuicksearchData"
+
+        # 默认清晰度：最高 2560；老配置停在旧默认 1440 时一次性升级
+        cfg3 = Config(tmp / "fresh" / "config.json")
+        assert cfg3.data["ppt_width"] == 2560, f"默认应 2560，实际 {cfg3.data['ppt_width']}"
+        old = tmp / "old" / "config.json"
+        old.parent.mkdir(parents=True, exist_ok=True)
+        old.write_text(json.dumps({"data_dir": "", "ppt_width": 1440}), encoding="utf-8")
+        assert Config(old).data["ppt_width"] == 2560, "旧的 1440 应升级到 2560"
+        keep = tmp / "keep" / "config.json"
+        keep.parent.mkdir(parents=True, exist_ok=True)
+        keep.write_text(json.dumps({"ppt_width": 1920}), encoding="utf-8")
+        assert Config(keep).data["ppt_width"] == 1920, "用户自己设的 1920 不应被改"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -504,7 +517,7 @@ def test_scale_performance() -> None:
         assert st.count_search_logs() == 1
         assert t_page < 1.0, f"首页搜索耗时 {t_page:.3f}s 超标"
         # 4) 搜索记录页：追加 3000 条后刷新只解析日志尾部并渲染最近 500 条，且要快
-        from app.ui.searchlog_page import SearchLogPage
+        from app.ui.searchlog_page import SearchLogPage, SHOW_ROWS as _SHOW_ROWS
         for i in range(3000):
             st.append_search_log(f"E{i} 报警记录{i} 处理", (i % 3 != 0))
         assert st.count_search_logs() == 3001
@@ -512,8 +525,8 @@ def test_scale_performance() -> None:
         t0 = time.perf_counter()
         slp.refresh()
         t_slp = time.perf_counter() - t0
-        assert slp.table.rowCount() == SearchLogPage.MAX_RENDER, \
-            f"应只渲染最近 {SearchLogPage.MAX_RENDER} 条，实际 {slp.table.rowCount()}"
+        assert slp.table.rowCount() == _SHOW_ROWS, \
+            f"应只渲染最近 {_SHOW_ROWS} 条，实际 {slp.table.rowCount()}"
         assert t_slp < 3.0, f"搜索记录页刷新耗时 {t_slp:.2f}s 超标"
         slp.filter_edit.setText("报警记录2999")
         slp.refresh()
@@ -531,7 +544,7 @@ def test_scale_performance() -> None:
             "他机写入后本机应能读到"
         print(f"  [INFO] 3000条SOP：搜索 {t_search * 1000:.0f}ms | "
               f"库表填充 {t_fill:.2f}s | 首页搜索+记录 {t_page * 1000:.0f}ms | "
-              f"记录页刷新 {t_slp * 1000:.0f}ms(渲染500行) | reload {t_reload * 1000:.1f}ms")
+              f"记录页刷新 {t_slp * 1000:.0f}ms(只渲染10行) | reload {t_reload * 1000:.1f}ms")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -597,6 +610,10 @@ def test_ui_smoke() -> None:
 
         # 搜索页：按钮触发，唯一结果直接打开，未找到自动记录
         sp = win.search_page
+        sp._rebuild_completions()
+        words = sp._completer_model.stringList()
+        assert "E4303" in words and "E4305" in words, "联想里应包含报警代码"
+        assert any("module not found" in w for w in words), "联想里应包含 SOP 名称"
         sp.input.setText("4303")
         sp._do_search()
         assert len(sp._results) == 1, f"搜索 4303 应命中 1 条，实际 {len(sp._results)}"
@@ -627,26 +644,96 @@ def test_ui_smoke() -> None:
         assert slp.table.rowCount() == 1, "有截图筛选应剩 1 条"
         slp.status_filter.setCurrentText("全部")
 
-        # 弹窗“选择照片”路径：从文件载入并提交（不经 exec）
-        from app.ui.search_page import ShotSubmitDialog
+        # 统一反馈窗：搜索无结果弹窗 与 “⚠ 反馈报错” 用同一个界面；
+        # 提交后自动写入反馈记录（带截图），首张截图同时挂到该条搜索记录上
+        from app.ui.feedback_dialog import FeedbackDialog
         rec2 = store.append_search_log("E8888 换句话说搜不到", False)
         photo = tmp / "手机照片.jpg"
         QImage(200, 150, QImage.Format_RGB32).save(str(photo))
-        dlg = ShotSubmitDialog(store, rec2.id, "E8888", win)
-        dlg._set_image(QImage(str(photo)), photo)
+        dlg = FeedbackDialog(store, query="E8888", log_id=rec2.id,
+                             shot_dir=tmp / "机台截图", parent=win)
+        dlg._add_paths([photo])
         dlg._submit()
-        rec2 = store.read_search_logs(limit=5)[0]   # 最新一条
+        assert dlg.feedback_id, "提交后应生成反馈记录"
+        fb2 = store.get_feedback(dlg.feedback_id)
+        assert fb2 is not None and fb2.query == "E8888" and fb2.shots, \
+            f"反馈记录应带截图：{fb2.shots if fb2 else None}"
+        assert store.feedback_shot_paths(fb2), "反馈截图文件应存在"
+        rec2 = next(r for r in store.read_search_logs(limit=20) if r.id == rec2.id)
         assert rec2.shot == f"shots/{rec2.id}.jpg", f"照片应随记录保存: {rec2.shot}"
+
+        # 取消反馈弹窗 → 只留搜索记录，绝不写反馈记录（防止口头取消也产生待办）
+        import app.ui.search_page as sp_mod
+        real_dlg = sp_mod.FeedbackDialog
+
+        class _RejectDlg(QDialog):
+            def __init__(self, *a, **k):
+                super().__init__(k.get("parent"))
+
+            def exec(self):
+                return QDialog.Rejected
+
+        n_fb_before = len(store.feedback)
+        sp._do_search_visible = sp.isVisible
+        sp.isVisible = lambda: True          # 自测里窗口未显示，强制走弹窗分支
+        sp_mod.FeedbackDialog = _RejectDlg
+        try:
+            sp.input.setText("E77777 绝对搜不到")
+            sp._do_search()
+            assert len(store.feedback) == n_fb_before, "取消弹窗不应写反馈记录"
+            assert store.read_search_logs(limit=1)[0].query == "E77777 绝对搜不到", \
+                "取消后应仍留下一条搜索记录"
+        finally:
+            sp_mod.FeedbackDialog = real_dlg
+            sp.isVisible = sp._do_search_visible
+            sp.input.setText("")
+
+        # 记录回收站：删除的反馈/搜索记录保留 7 天，可恢复
+        from app.ui.recycle_dialog import RecycleDialog
+        fb_r = store.add_feedback("E4444 待删", "回收站验证")
+        store.delete_feedback(fb_r.id)
+        rd = RecycleDialog(store, parent=win, on_changed=win.feedback_page.refresh)
+        rd.refresh()
+        assert rd.table.rowCount() == 1, "回收站应显示刚删除的反馈"
+        rd.table.selectRow(0)
+        rd._restore()
+        assert store.get_feedback(fb_r.id) is not None, "恢复后应回到反馈列表"
+        assert rd.table.rowCount() == 0, "恢复后回收站应清空该条"
+        rd.deleteLater()
+
+        # 设置页：PPT 清晰度默认 2560 + 最下方签名行
+        from PySide6.QtWidgets import QLabel as _QLabel
+        from app.ui.settings_dialog import SettingsDialog
+        sd = SettingsDialog(win.pwd_gate, win.cfg, store, win)
+        assert sd.width_spin.value() == 2560, f"截图/新建应默认最高 2560，实际 {sd.width_spin.value()}"
+        sig = sd.findChild(_QLabel, "Signature")
+        assert sig is not None and "无论以何种方式帮助他人" in sig.text(), "设置页应有签名行"
+        sd.deleteLater()
         assert store.search_log_shot_path(rec2.id) is not None
 
+        # 机台截图一键抓取：按日期取最近 N 张（日期子文件夹 + 平铺文件混放）
+        from datetime import date as _date
+        shot_dir = tmp / "机台截图"
+        (shot_dir / _date.today().isoformat()).mkdir(parents=True, exist_ok=True)
+        QImage(240, 160, QImage.Format_RGB32).save(
+            str(shot_dir / _date.today().isoformat() / "机台截图1.png"))
+        QImage(240, 160, QImage.Format_RGB32).save(str(shot_dir / "20261206_2.png"))
+        dlg2 = FeedbackDialog(store, query="E7777", shot_dir=shot_dir, parent=win)
+        dlg2.grab_count.setValue(2)
+        dlg2._grab_machine_shots()
+        assert len(dlg2._shots) == 2, f"应抓取 2 张，实际 {len(dlg2._shots)}"
+        dlg2.deleteLater()
+
         # 截图查看窗：另存到指定位置
-        from app.ui.searchlog_page import ShotViewDialog, _safe_filename
-        sv = ShotViewDialog(rec2.query, store.search_log_shot_path(rec2), win)
+        from app.ui.shot_dialog import ShotViewDialog, safe_filename
+        sv = ShotViewDialog(rec2.query, [store.search_log_shot_path(rec2)], parent=win)
         dest = tmp / "另存输出.png"
         assert sv._save_to(dest) and dest.exists(), "另存截图应成功"
-        cleaned = _safe_filename('E99/1*?:报警')
+        sv.deleteLater()
+        cleaned = safe_filename('E99/1*?:报警')
         assert not any(c in cleaned for c in '\\/:*?"<>|'), "文件名非法字符应被替换"
         assert cleaned.startswith("E99") and cleaned.endswith("报警")
+        dlg.deleteLater()
 
         # 查看器
         vp = win.viewer_page
@@ -710,16 +797,26 @@ def test_ui_smoke() -> None:
         assert not err
         ed2.deleteLater()
 
-        # 反馈
+        # 反馈（前面已提交一条带截图的 E8888 反馈，这里只验证状态流转与筛选）
         fb_id = store.add_feedback("E4303 没找到", "测试").id
         fp_page = win.feedback_page
         fp_page.refresh()
-        assert fp_page.table.rowCount() == 1
+        assert fp_page.table.rowCount() >= 1
         store.set_feedback_status(fb_id, True)
         fp_page.refresh()
         fp_page.status_filter.setCurrentText("待补充")
         fp_page.refresh()
-        assert fp_page.table.rowCount() == 0, "已解决的记录不应出现在待补充筛选中"
+        visible_queries = [fp_page.table.item(r, 1).text()
+                           for r in range(fp_page.table.rowCount())]
+        assert "E4303 没找到" not in visible_queries, "已解决的记录不应出现在待补充筛选中"
+        fp_page.status_filter.setCurrentText("全部")
+        # 反馈页“查看截图”按钮：有附件的记录才可用
+        fp_page.refresh()
+        row_with_shot = next((r for r in range(fp_page.table.rowCount())
+                              if fp_page.table.item(r, 3).text().startswith("📎")), None)
+        assert row_with_shot is not None, "带截图的反馈应显示 📎 张数"
+        fp_page.table.selectRow(row_with_shot)
+        assert fp_page.shot_btn.isEnabled(), "有截图时“查看截图”应可用"
 
         # 多机同步（放在最后，不影响前面的行数断言）：
         # 另一台电脑（另一个 Store 实例）新增 SOP / 产生记录，本机不重启即可见
@@ -835,11 +932,359 @@ def test_ui_smoke() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ---------------- 搜索日志：追加式写入 + 去重 ----------------
+def test_searchlog_dedupe() -> None:
+    """补截图/删除都走“追加一行”，读取端按 id 去重；归档历史不得被复制进活动日志。"""
+    from app.store import Store
+    tmp = Path(tempfile.mkdtemp(prefix="qs_log_"))
+    try:
+        st = Store(tmp / "数据目录")
+        r1 = st.append_search_log("E4303", True)
+        r2 = st.append_search_log("E9999", False)
+        shot = tmp / "截图.png"
+        shot.write_bytes(b"\x89PNG fake")
+        st.set_search_log_shot(r2.id, shot)
+        assert st.count_search_logs() == 2, "补截图不应让记录数变多"
+        logs = st.read_search_logs(limit=10)
+        assert [x.id for x in logs] == [r2.id, r1.id], "同一 id 只应出现一次"
+        assert logs[0].shot, "补的截图应能读回来"
+
+        assert st.delete_search_log(r1.id) is True
+        assert st.count_search_logs() == 1, "删除后应只剩 1 条"
+        assert all(x.id != r1.id for x in st.read_search_logs(limit=10)), "删除标记应生效"
+        assert st.delete_search_log(r1.id) is False, "重复删除应返回 False"
+
+        # 归档后：给归档里的记录补截图、删活动里的记录——历史行不得被复制进活动日志
+        st.SEARCHLOG_ROTATE_BYTES = 32 * 1024
+        old = st.append_search_log("旧记录", True)
+        for i in range(600):
+            st.append_search_log(f"Q{i}", True)
+        assert list(st.data_dir.glob("searchlog-*.jsonl")), "应产生归档文件"
+        # 同一秒内连续两次轮转时归档名不能撞车（撞车会覆盖掉前一个归档 = 丢记录）
+        assert len(st.read_all_search_logs()) >= 601, \
+            f"轮转不应丢记录，实际只剩 {len(st.read_all_search_logs())} 条"
+        before = st.read_all_search_logs()
+        st.set_search_log_shot(old.id, shot)   # 归档中的记录补截图
+        st.delete_search_log(r2.id)            # 活动中的记录删除
+        after = st.read_all_search_logs()
+        assert len(after) == len(before) - 1, \
+            f"删除 1 条后总数应只减 1：{len(before)} → {len(after)}（复制归档会变多）"
+        ids = [x.id for x in after]
+        assert len(ids) == len(set(ids)), "全量导出不应出现重复 id"
+        assert any(x.id == old.id and x.shot for x in after), "归档记录补的截图应读得到"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------- 搜索记录按月归档（Excel 占用 / 人工修改） ----------------
+def _exclusive_lock(path: Path):
+    """用 Windows 独占句柄模拟「Excel 正打开这个 CSV」：deny 读写 + deny 删除。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except ImportError:
+        return None
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                                ctypes.c_void_p]
+    h = k32.CreateFileW(str(path), 0x80000000, 0, None, 3, 0x80, None)  # GENERIC_READ, share=0
+    if h in (None, 0xFFFFFFFFFFFFFFFF, ctypes.c_void_p(-1).value):
+        return None
+    return h
+
+
+def _unlock(handle) -> None:
+    if handle is None:
+        return
+    import ctypes
+    ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(handle))
+
+
+def test_archive_monthly() -> None:
+    """按月归档：只归档上个月及更早；Excel 占用时落待补副本；人工改过的不覆盖。"""
+    from datetime import datetime
+    from app import archive
+    from app.store import SearchLog, Store
+
+    tmp = Path(tempfile.mkdtemp(prefix="qs_arch_"))
+    try:
+        st = Store(tmp / "数据目录")
+        def add(q, when, found=True, shot=""):
+            st._append_log_record(SearchLog(query=q, found=found, time=when, shot=shot))
+        add("E1001", "2026-09-03 08:10:00")
+        add("E1002", "2026-09-20 09:20:00", found=False)
+        add("E2001", "2026-10-05 10:30:00")
+        add("E2002", "2026-10-06 11:40:00")
+        add("E3001", "2026-12-01 12:00:00")      # 当月：不归档
+
+        now = datetime(2026, 12, 6, 21, 0, 0)
+        rep = archive.run_archive(st, now=now, force=True)
+        assert rep.ok, rep.error
+        adir = st.data_dir / "历史记录"
+        sep, oct_ = adir / "搜索记录_2026-09.csv", adir / "搜索记录_2026-10.csv"
+        assert sep.exists() and oct_.exists(), list(adir.iterdir())
+        assert not (adir / "搜索记录_2026-12.csv").exists(), "当月的记录不应归档"
+
+        raw = sep.read_bytes()
+        assert raw.startswith(b"\xef\xbb\xbf"), "CSV 必须带 UTF-8 BOM（Excel 直开不乱码）"
+        text = raw.decode("utf-8-sig")
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        assert lines[0] == "日期,时间,所搜报警代码,结果,报错截图", lines[0]
+        assert len(lines) == 3, f"9 月应 2 条记录 + 表头，实际 {len(lines)} 行"
+        assert "缺少对应SOP" in text
+
+        # 幂等：同月再跑不应重写（文件 mtime 不变）
+        mtime = sep.stat().st_mtime_ns
+        rep2 = archive.run_archive(st, now=now, force=True)
+        assert not rep2.written, f"无新记录不应重写：{rep2.written}"
+        assert sep.stat().st_mtime_ns == mtime
+
+        # ---- 场景1：Excel 正打开该月 CSV，同时该月又来了新记录 ----
+        add("E2003", "2026-10-31 23:50:00")
+        lock = _exclusive_lock(oct_)
+        assert lock is not None, "无法加独占锁，测试环境不支持"
+        try:
+            rep3 = archive.run_archive(st, now=now, force=True)
+            assert rep3.pending, "文件被占用时应生成待补副本"
+            pending_files = list(adir.glob("搜索记录_2026-10_待补_*.csv"))
+            assert pending_files, list(adir.iterdir())
+            ptext = pending_files[0].read_text(encoding="utf-8-sig")
+            assert len([x for x in ptext.splitlines() if x.strip()]) == 4, \
+                "待补副本必须包含新记录（数据不能丢）"
+            state = json.loads((adir / "_归档状态.json").read_text(encoding="utf-8"))
+            assert [p["month"] for p in state["pending"]] == ["2026-10"], state["pending"]
+        finally:
+            _unlock(lock)
+
+        # 被占用的正式文件应保持原样（写入被系统拒绝，没有半截内容）
+        assert len([x for x in oct_.read_text(encoding="utf-8-sig").splitlines()
+                    if x.strip()]) == 3, "被占用时正式文件不得被改动"
+
+        # ---- 场景2：Excel 关掉后再跑 → 自动补写成正式文件，待补副本消失 ----
+        rep4 = archive.run_archive(st, now=now, force=True)
+        assert not rep4.pending, f"Excel 关闭后应补写成功：{rep4.pending}"
+        assert len([x for x in oct_.read_text(encoding="utf-8-sig").splitlines()
+                    if x.strip()]) == 4, "正式文件应包含补写后的 4 条"
+        assert not list(adir.glob("搜索记录_2026-10_待补_*.csv")), "待补副本应被清理"
+
+        # ---- 场景3：工程师手工改过 9 月表（加备注列），软件绝不覆盖 ----
+        edited = sep.read_text(encoding="utf-8-sig") + "（工程师手写备注，勿删）,,\n"
+        sep.write_text(edited, encoding="utf-8-sig")
+        add("E1003", "2026-09-28 15:00:00")       # 该月又来一条新记录
+        rep5 = archive.run_archive(st, now=now, force=True)
+        assert rep5.human_modified, "应检测到归档文件被人工修改"
+        assert "工程师手写备注" in sep.read_text(encoding="utf-8-sig"), "人工修改的内容必须保留"
+        sups = list(adir.glob("搜索记录_2026-09_补充_*.csv"))
+        assert sups, "人工改过的月份有新记录时应另存补充文件"
+        assert len([x for x in sups[0].read_text(encoding="utf-8-sig").splitlines()
+                    if x.strip()]) == 4, "补充文件应含完整 3 条 + 表头"
+
+        # 当月已扫描过 → 快速路径直接返回（不再全量扫描）
+        rep6 = archive.run_archive(st, now=now)
+        assert not rep6.ran and rep6.reason, "同月重复触发应走快速路径"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------- 机台截图抓取 ----------------
+def test_machine_shots() -> None:
+    from datetime import date
+    from app.machineshots import available_count, latest_date, pick_latest
+    tmp = Path(tempfile.mkdtemp(prefix="qs_shots_"))
+    try:
+        root = tmp / "机台截图"
+        root.mkdir()
+        (root / "2026-12-05").mkdir()
+        (root / "2026-12-05" / "a.png").write_bytes(b"\x89PNG fake")
+        (root / "2026-12-05" / "b.jpg").write_bytes(b"\x89PNG fake")
+        (root / "20261203_1030.png").write_bytes(b"\x89PNG fake")   # 文件名带日期
+        old = root / "无日期.png"
+        old.write_bytes(b"\x89PNG fake")
+        os.utime(old, (1701000000, 1701000000))                     # 2023-11-26，最旧
+        (root / "说明.txt").write_text("不是图片", encoding="utf-8")  # 非图片应忽略
+
+        assert latest_date(root) == date(2026, 12, 5), latest_date(root)
+        assert available_count(root) == 4, available_count(root)
+        assert available_count(root, date(2026, 12, 5)) == 2
+
+        picked = pick_latest(root, 3)
+        assert len(picked) == 3, picked
+        assert {p.parent.name for p in picked[:2]} == {"2026-12-05"}, "同一天的最新两张应排最前"
+        assert picked[2].name == "20261203_1030.png", "第三张应是文件名日期那天"
+        assert old not in picked, "最旧的（mtime）不应入选"
+
+        # 指定日期：先给当天的，不够再按日期往前补齐
+        day3 = pick_latest(root, 3, target_date=date(2026, 12, 3))
+        assert day3[0].name == "20261203_1030.png"
+        assert len(day3) == 3 and day3[1].parent.name == "2026-12-05", "不足时应往前补"
+
+        assert pick_latest(tmp / "不存在", 3) == [], "目录不存在应返回空"
+        assert pick_latest(root, 0) == []
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------- 反馈附件截图 ----------------
+def test_feedback_shots() -> None:
+    from app.store import Store
+    tmp = Path(tempfile.mkdtemp(prefix="qs_fbshot_"))
+    try:
+        st = Store(tmp / "数据目录")
+        s1 = tmp / "图1.png"
+        s2 = tmp / "图2.jpg"
+        s1.write_bytes(b"\x89PNG fake")
+        s2.write_bytes(b"\x89PNG fake")
+        fb = st.add_feedback("E4303 没找到", "已附截图", shot_sources=[s1, s2])
+        assert len(fb.shots) == 2, fb.shots
+        again = Store(tmp / "数据目录").get_feedback(fb.id)
+        assert again is not None and len(again.shots) == 2, "截图路径应持久化"
+        paths = st.feedback_shot_paths(again)
+        assert len(paths) == 2 and all(p.exists() for p in paths)
+        assert paths[0].name.startswith("shot_01"), paths[0].name
+        st.delete_feedback(fb.id)
+        assert st.feedback_shots_dir(fb.id).exists(), \
+            "删除后截图应保留（回收站 7 天内可恢复）"
+        assert st.recycle_count() == 1, "删除的反馈应进入回收站"
+        st.purge_recycle_item("feedback", fb.id)     # 彻底删除才清文件
+        assert not st.feedback_shots_dir(fb.id).exists(), "彻底删除应连带清理截图目录"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------- 回收站：7 天保留 / 恢复 / 过期清理 ----------------
+def test_recycle_bin() -> None:
+    """反馈与搜索记录删除后进回收站，7 天内可恢复，过期自动清理并删截图。"""
+    from datetime import datetime
+    from app.store import Store
+
+    tmp = Path(tempfile.mkdtemp(prefix="qs_recy_"))
+    try:
+        st = Store(tmp / "数据目录")
+        shot = tmp / "截图.png"
+        shot.write_bytes(b"\x89PNG fake")
+        fb = st.add_feedback("E4303 没找到", "测试", shot_sources=[shot])
+        rec = st.append_search_log("E4303", False)
+        st.set_search_log_shot(rec.id, shot)
+        rec = st.read_search_logs(limit=5)[0]
+        assert rec.shot, "先确认截图挂上了"
+
+        # 1) 删除 → 原列表看不见，回收站里有，截图仍保留
+        assert st.delete_feedback(fb.id) is True
+        assert st.get_feedback(fb.id) is None
+        assert st.delete_search_log(rec.id) is True
+        assert all(x.id != rec.id for x in st.read_search_logs(limit=10))
+        entries = st.recycle_entries()
+        assert len(entries) == 2, entries
+        assert {e["kind"] for e in entries} == {"feedback", "searchlog"}
+        assert all(e["days_left"] == 7 for e in entries), entries
+        shot_file = st.data_dir / rec.shot
+        assert shot_file.exists(), "回收期内截图不能被删"
+        assert st.feedback_shots_dir(fb.id).exists()
+
+        # 2) 恢复 → 回到原列表、截图还在、回收站清空
+        for e in entries:
+            assert st.restore_recycle(e["kind"], e["id"]), e
+        assert st.get_feedback(fb.id) is not None, "反馈应恢复"
+        assert any(x.id == rec.id for x in st.read_search_logs(limit=10)), "搜索记录应恢复"
+        assert st.recycle_count() == 0, "恢复后回收站应为空"
+        assert st.search_log_shot_path(rec.id) is not None, "恢复后截图仍可用"
+
+        # 3) 过期（>7 天）→ 自动清理并删文件
+        st.delete_feedback(fb.id)
+        st.delete_search_log(rec.id)
+        state_path = st.data_dir / "recycle.json"
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        for r in raw["records"]:
+            r["deleted_at"] = "2026-01-01 00:00:00"
+            r["expire_at"] = "2026-01-08 00:00:00"      # 早就过期
+        state_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        st.recycle.reload()
+        entries = st.recycle_entries()
+        assert entries == [], f"过期条目应被清理：{entries}"
+        assert not st.feedback_shots_dir(fb.id).exists(), "过期后截图应删除"
+        assert not shot_file.exists(), "过期后搜索记录截图应删除"
+
+        # 4) 清空搜索记录 → 整批进回收站
+        for i in range(5):
+            st.append_search_log(f"批量{i}", True)
+        st.clear_search_logs()
+        assert st.count_search_logs() == 0
+        assert st.recycle_count() == 5, f"清空的 5 条应进回收站：{st.recycle_count()}"
+
+        # 5) 彻底删除单条：条目消失且不再回来
+        target = st.recycle_entries()[0]
+        assert st.purge_recycle_item(target["kind"], target["id"])
+        assert st.recycle_count() == 4
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------- 老版本搜索记录兼容 ----------------
+def test_legacy_searchlog_upgrade() -> None:
+    """v1.7 及更早版本的 searchlog.json（字段名/时间格式不同）升级后必须能看到。"""
+    from app.store import Store
+
+    tmp = Path(tempfile.mkdtemp(prefix="qs_legacy_"))
+    try:
+        data = tmp / "数据目录"
+        data.mkdir(parents=True)
+        legacy = {"version": 1, "records": [
+            {"id": 1, "keyword": "E4303", "date": "2026-09-21", "time": "10:23:45",
+             "result": "已搜到"},
+            {"id": 2, "alarm_code": "E8811", "datetime": "2026-09-22 08:00:00",
+             "result": "缺少SOP", "screenshot": "shots/2.png"},
+            {"id": "abc", "query": "E5201 门传感器", "time": "2026-09-23 09:30:00",
+             "found": False},
+        ]}
+        (data / "searchlog.json").write_text(json.dumps(legacy, ensure_ascii=False),
+                                             encoding="utf-8")
+        st = Store(data)
+        recs = st.read_all_search_logs()
+        assert len(recs) == 3, f"老记录应全部迁过来：{recs}"
+        assert recs[0].query == "E4303" and recs[0].time == "2026-09-21 10:23:45"
+        assert recs[0].found is True, "result='已搜到' 应解析为 True"
+        assert recs[1].query == "E8811" and recs[1].found is False
+        assert recs[1].shot == "shots/2.png", "旧版 screenshot 字段应映射到 shot"
+        assert recs[2].query == "E5201 门传感器"
+        assert (data / "searchlog.json.bak").exists(), "旧文件应改名保留，不删除"
+        assert not (data / "searchlog.json").exists()
+
+        st2 = Store(data)                             # 再次打开：不能重复迁移
+        assert len(st2.read_all_search_logs()) == 3, "重复打开不应产生重复记录"
+
+        # 另一种老格式：整个文件就是 JSON 数组 + 逐行 JSONL
+        data2 = tmp / "数据目录2"
+        data2.mkdir()
+        (data2 / "search_log.json").write_text(
+            json.dumps([{"query": "E1", "time": "2026-08-01 09:00:00"}], ensure_ascii=False),
+            encoding="utf-8")
+        assert len(Store(data2).read_all_search_logs()) == 1
+
+        data3 = tmp / "数据目录3"
+        data3.mkdir()
+        (data3 / "searchlogs.json").write_text(
+            '{"query": "行1", "time": "2026-08-02 09:00:00"}\n'
+            '{"query": "行2", "time": "2026-08-03 09:00:00"}\n', encoding="utf-8")
+        assert len(Store(data3).read_all_search_logs()) == 2, "逐行 JSONL 也要能认"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def run_all(include_ui: bool = True) -> int:
     print(f"Quicksearch 自检（UI冒烟: {'开' if include_ui else '关'}）")
+    from app import archive as _archive
+    _archive.AUTORUN = False      # 自测里归档由用例显式调用，避免后台线程干扰断言
     _case("模糊搜索", test_search)
     _case("搜索排序", test_search_ranking)
     _case("数据存取/中文路径", test_store_roundtrip)
+    _case("搜索日志增量去重", test_searchlog_dedupe)
+    _case("老版本记录升级兼容", test_legacy_searchlog_upgrade)
+    _case("回收站(7天保留)", test_recycle_bin)
+    _case("搜索记录按月归档", test_archive_monthly)
+    _case("反馈截图附件", test_feedback_shots)
+    _case("机台截图抓取", test_machine_shots)
     _case("原子写入与损坏恢复", test_atomic_and_corrupt)
     _case("自然排序", test_natural_sort)
     _case("配置读写", test_config)

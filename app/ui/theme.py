@@ -26,6 +26,8 @@ QLabel#Title {{ font-size: 30px; font-weight: 700; }}
 QLabel#Subtitle {{ color: {MUTED}; font-size: 14px; }}
 QLabel#CardTitle {{ font-size: 16px; font-weight: 600; }}
 QLabel#Muted {{ color: {MUTED}; }}
+QLabel#Muted[warn="true"] {{ color: #b25e09; font-weight: 600; }}
+QLabel#Signature {{ color: #8b97ab; font-size: 12px; font-style: italic; padding: 6px 0 2px 0; }}
 QLabel#Big {{ font-size: 18px; font-weight: 600; }}
 
 /* ---- 搜索 ---- */

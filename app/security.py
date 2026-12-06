@@ -17,7 +17,7 @@ from .store import save_json_atomic
 
 _DEFAULT_SALT = "quicksearch-sop-lib"
 # 出厂密码的加盐哈希（明文不出现在源码/文档/仓库中；修改密码后随机换盐）
-_DEFAULT_HASH = "e5d807a2a2cd4b217504c1afe3c794d0cd85a2e7a2cd08d6418866590ee95add"
+_DEFAULT_HASH = "fbad034c187eca95a9705063c161f059da26e40b02c2717643320193317ce391"
 
 
 def _hash(password: str, salt: str) -> str:

@@ -3,8 +3,8 @@
 - 打包后：exe 所在目录为程序根目录；源码运行：项目根目录。
 - 数据目录（SOP 库）默认放在程序根目录下的 Data 文件夹（便携式），
   若该位置不可写则退回到 %LOCALAPPDATA%\\Quicksearch\\Data。
-- 程序自身的小配置（数据目录、PPT 导出宽度）存放在 %APPDATA%/Quicksearch/config.json，
-  保证只读安装位置下也能正常工作。
+- 程序自身的小配置（数据目录、PPT 导出宽度、机台截图目录）存放在
+  %APPDATA%/Quicksearch/config.json，保证只读安装位置下也能正常工作。
 - 数据目录优先级：环境变量 QUICKSEARCH_DATA_DIR > 配置文件 > 默认位置。
   局域网共享部署时把数据目录指向 \\\\服务器\\共享目录 即可多机共用一套 SOP 库。
 """
@@ -17,7 +17,8 @@ import tempfile
 from pathlib import Path
 
 APP_NAME = "Quicksearch"
-APP_VERSION = "1.7.1"
+DEFAULT_PPT_WIDTH = 2560    # PPT 转图片默认取最高清晰度（4K 级宽度，SOP 截图放大看更清楚）
+APP_VERSION = "1.9.0"
 APP_TITLE = "Quicksearch — SOP 快速查找"
 
 
@@ -90,7 +91,18 @@ class Config:
         except Exception:
             self.data = {}
         self.data.setdefault("data_dir", "")      # 空 = 使用默认位置
-        self.data.setdefault("ppt_width", 1440)   # PPT 转图片的目标宽度（像素）
+        self.data.setdefault("ppt_width", DEFAULT_PPT_WIDTH)
+        # 老配置若还停在旧默认值 1440，一次性升到最高清晰度（2560）；
+        # 用户自己设过的其它值（如 1920）不动，标记后不再反复覆盖。
+        if not self.data.get("ppt_width_upgraded"):
+            try:
+                if int(self.data.get("ppt_width") or 0) <= 1440:
+                    self.data["ppt_width"] = DEFAULT_PPT_WIDTH
+            except (TypeError, ValueError):
+                self.data["ppt_width"] = DEFAULT_PPT_WIDTH
+            self.data["ppt_width_upgraded"] = True
+        # 机台截图目录（工程师在设置里指定）：线上人员反馈报错时可一键抓取最近截图
+        self.data.setdefault("machine_shot_dir", "")
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

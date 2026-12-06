@@ -2,203 +2,35 @@
 
 - 输入报警代码/关键词，点“🔍 搜索”（或回车）执行搜索：
   唯一命中直接打开；多个命中弹结果列表选择；
-  未找到 → 弹窗提示“此报错暂无对应SOP”，引导产线人员粘贴机台报错截图，
-  截图随搜索记录一起保存，工程师在“搜索记录”里可查看。
+  未找到 → 提示“此报错暂无对应SOP”，并弹出与“⚠ 反馈报错”一致的反馈窗
+  （报警内容预填、可粘贴截图 / 选图 / 抓取机台截图），提交后自动写入反馈记录，
+  首张截图同时挂到该条搜索记录上，工程师在“搜索记录”“反馈记录”里都能看到。
+- 输入时按库里的 SOP 名称/报警代码给出联想下拉（↑/↓ 选择、回车打开、Esc 收起）。
 """
 from __future__ import annotations
 
-import shutil
-import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QImage, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QLabel,
+from PySide6.QtCore import QSize, QStringListModel, Qt, Signal
+from PySide6.QtWidgets import (QCompleter, QDialog, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem,
-                               QPlainTextEdit, QPushButton, QVBoxLayout,
-                               QWidget)
+                               QPushButton, QVBoxLayout, QWidget)
 
 from app import search
+from app.config import Config
 from app.store import Store
-from .common import FlashLabel, confirm, elide, info, warn
-
-IMAGE_FILE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
-
-
-class ShotSubmitDialog(QDialog):
-    """未找到 SOP 时弹出：引导用户粘贴机台报错截图（Ctrl+V 或按钮）。"""
-
-    def __init__(self, store: Store, log_id: str, query: str,
-                 parent: QWidget | None = None):
-        super().__init__(parent)
-        self.store = store
-        self.log_id = log_id
-        self._img: QImage | None = None
-        self._file: Path | None = None
-
-        self.setWindowTitle("提交机台报错截图")
-        self.setMinimumWidth(520)
-
-        tip = QLabel(f"⚠ 此报错暂无对应 SOP：\n「{elide(query, 80)}」\n\n"
-                     "请提交机台报错截图，工程师会根据截图尽快补充对应 SOP。")
-        tip.setObjectName("NotFoundHint")
-        tip.setWordWrap(True)
-        tip.setAlignment(Qt.AlignLeft)
-
-        self.preview = QLabel("按 Ctrl+V 粘贴截图，\n或点下方“选择照片”从文件夹里选一张\n"
-                              "（支持 PrintScreen/聊天工具截图、手机照片等图片文件）")
-        self.preview.setAlignment(Qt.AlignCenter)
-        self.preview.setMinimumSize(420, 240)
-        self.preview.setWordWrap(True)
-        self.preview.setStyleSheet(
-            "background:#f7f9fc; border:2px dashed #c9d6ee; border-radius:10px; color:#8a97ac;")
-
-        paste_btn = QPushButton("📋 粘贴截图 (Ctrl+V)")
-        paste_btn.clicked.connect(self._paste)
-        file_btn = QPushButton("📁 选择照片…")
-        file_btn.setToolTip("从电脑文件夹里选择一张机台报错照片")
-        file_btn.clicked.connect(self._pick_file)
-
-        btns = QDialogButtonBox()
-        ok = btns.addButton("提交", QDialogButtonBox.AcceptRole)
-        ok.setObjectName("Primary")
-        skip = btns.addButton("暂不提交截图", QDialogButtonBox.AcceptRole)
-        btns.addButton("关闭", QDialogButtonBox.RejectRole)
-        btns.accepted.connect(self._submit)          # 提交 / 暂不提交 都走这里
-        btns.rejected.connect(self.reject)
-        self._skip_btn = skip
-
-        lay = QVBoxLayout(self)
-        lay.setSpacing(10)
-        lay.addWidget(tip)
-        lay.addWidget(self.preview, 1)
-        row = QHBoxLayout()
-        row.addWidget(paste_btn)
-        row.addWidget(file_btn)
-        row.addStretch(1)
-        row.addWidget(btns)
-        lay.addLayout(row)
-
-        sc = QShortcut(QKeySequence("Ctrl+V"), self)
-        sc.activated.connect(self._paste)
-
-    # ---------- 粘贴 ----------
-    def _paste(self) -> None:
-        from PySide6.QtWidgets import QApplication
-        cb = QApplication.clipboard()
-        md = cb.mimeData()
-        if md.hasUrls():
-            for url in md.urls():
-                p = Path(url.toLocalFile())
-                if p.suffix.lower() in IMAGE_FILE_EXTS and p.exists():
-                    img = QImage(str(p))
-                    if not img.isNull():
-                        self._set_image(img, p)
-                        return
-            info(self, "提示", "剪贴板里复制的文件不是图片。\n请复制 png/jpg 图片文件，或直接截图后再按 Ctrl+V。")
-            return
-        if md.hasImage():
-            img = cb.image()
-            if not img.isNull():
-                self._set_image(img, None)
-                return
-        info(self, "提示", "剪贴板里没有图片。\n请先截图（PrintScreen 或聊天工具截图），"
-                           "或在资源管理器里复制图片文件后再按 Ctrl+V。")
-
-    def _pick_file(self) -> None:
-        """从文件夹选择一张报错照片（不依赖剪贴板）。"""
-        from PySide6.QtWidgets import QFileDialog
-        path, _ = QFileDialog.getOpenFileName(
-            self, "选择机台报错照片", "",
-            "图片 (*.png *.jpg *.jpeg *.bmp *.gif *.webp);;所有文件 (*.*)")
-        if not path:
-            return
-        img = QImage(path)
-        if img.isNull():
-            warn(self, "提示", f"无法读取该图片文件：\n{path}")
-            return
-        self._set_image(img, Path(path))
-
-    def _set_image(self, img: QImage, src_file: Path | None) -> None:
-        self._img = img
-        self._file = src_file
-        from PySide6.QtGui import QPixmap
-        pm_scaled = img.scaled(self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        self.preview.setPixmap(QPixmap.fromImage(pm_scaled))
-        self.preview.setText("")
-
-    # ---------- 提交 ----------
-    def _submit(self) -> None:
-        if self.sender() is self._skip_btn:
-            self.accept()   # 只保留自动记录，不提交图片
-            return
-        if self._img is None:
-            if not confirm(self, "尚未粘贴截图",
-                           "还没有粘贴截图。只保留本次记录、不提交图片吗？"):
-                return
-            self.accept()
-            return
-        tmpdir = Path(tempfile.mkdtemp(prefix="qs_shot_"))
-        try:
-            # 文件选择保留原扩展名；剪贴板截图统一存 PNG
-            ext = (self._file.suffix.lower() if self._file else ".png") or ".png"
-            tmp = tmpdir / f"{self.log_id}{ext}"
-            if self._file is not None:
-                shutil.copyfile(self._file, tmp)
-            else:
-                self._img.save(str(tmp))
-            self.store.set_search_log_shot(self.log_id, tmp)
-        except OSError as e:
-            warn(self, "保存失败", f"截图保存失败：{e}\n若使用共享目录请检查网络与权限。")
-            return
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-        self.accept()
-
-
-class FeedbackDialog(QDialog):
-    """产线人员反馈：没搜到的报警 + 可选备注。"""
-
-    def __init__(self, query: str, parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setWindowTitle("反馈报错 — SOP 缺失")
-        self.setMinimumWidth(460)
-        lab1 = QLabel("报警 / 故障内容（必填）：")
-        self.query_edit = QLineEdit(query.strip())
-        self.query_edit.setPlaceholderText("例如：E4303 module not found")
-        lab2 = QLabel("备注（选填）：")
-        self.remark_edit = QPlainTextEdit()
-        self.remark_edit.setPlaceholderText("可以补充现象、机台号、处理经过等，方便工程师补充SOP")
-        self.remark_edit.setFixedHeight(90)
-        tip = QLabel("提交后工程师会在“反馈记录”里跟进并补充对应 SOP。")
-        tip.setObjectName("Muted")
-
-        btns = QDialogButtonBox()
-        ok = btns.addButton("提交反馈", QDialogButtonBox.AcceptRole)
-        btns.addButton("取消", QDialogButtonBox.RejectRole)
-        ok.setObjectName("Primary")
-        btns.accepted.connect(self.accept)
-        btns.rejected.connect(self.reject)
-
-        lay = QVBoxLayout(self)
-        lay.setSpacing(8)
-        lay.addWidget(lab1)
-        lay.addWidget(self.query_edit)
-        lay.addWidget(lab2)
-        lay.addWidget(self.remark_edit)
-        lay.addWidget(tip)
-        lay.addWidget(btns)
-
-    def values(self) -> tuple[str, str]:
-        return self.query_edit.text().strip(), self.remark_edit.toPlainText().strip()
+from .common import FlashLabel, elide
+from .feedback_dialog import FeedbackDialog
 
 
 class SearchPage(QWidget):
     open_sop = Signal(str)   # 携带 sop_id
 
-    def __init__(self, store: Store, parent: QWidget | None = None):
+    def __init__(self, store: Store, cfg: Config | None = None,
+                 parent: QWidget | None = None):
         super().__init__(parent)
         self.store = store
+        self.cfg = cfg or Config()
         self._results: list = []
 
         root = QVBoxLayout(self)
@@ -227,6 +59,16 @@ class SearchPage(QWidget):
         row.addWidget(self.input, 1)
         row.addWidget(self.search_btn)
 
+        # 联想下拉：输入 4303 也能匹配到 E4303（包含匹配）
+        self._completer_model = QStringListModel(self)
+        self.completer = QCompleter(self._completer_model, self)
+        self.completer.setCaseSensitivity(Qt.CaseInsensitive)
+        self.completer.setFilterMode(Qt.MatchContains)
+        self.completer.setCompletionMode(QCompleter.PopupCompletion)
+        self.completer.setMaxVisibleItems(12)
+        self.completer.activated.connect(self._on_completion_activated)
+        self.input.setCompleter(self.completer)
+
         # 结果区
         self.count_label = QLabel("")
         self.count_label.setObjectName("Muted")
@@ -244,7 +86,7 @@ class SearchPage(QWidget):
 
         # 底部操作
         bottom = QHBoxLayout()
-        self.feedback_btn = QPushButton("⚠ 反馈报错（找不到SOP时点这里，可写备注）")
+        self.feedback_btn = QPushButton("⚠ 反馈报错（找不到SOP时点这里，可写备注、贴截图）")
         self.feedback_btn.setObjectName("Warn")
         self.feedback_btn.clicked.connect(self._submit_feedback)
         self.flash = FlashLabel()
@@ -264,13 +106,55 @@ class SearchPage(QWidget):
         root.addStretch(1)
         root.addLayout(bottom)
 
+        self._rebuild_completions()
+
     # ---------- 对外 ----------
     def refresh(self) -> None:
         """回到首页时只聚焦输入框，保留上次结果，不重复搜索/记录。"""
+        self._rebuild_completions()
         self.input.setFocus()
 
     def set_store(self, store: Store) -> None:
         self.store = store
+        self._rebuild_completions()
+
+    def set_cfg(self, cfg: Config) -> None:
+        self.cfg = cfg
+
+    def _shot_dir(self) -> Path | None:
+        """工程师配置的机台截图目录（未配置返回 None）。"""
+        text = str(self.cfg.data.get("machine_shot_dir") or "").strip()
+        return Path(text) if text else None
+
+    def _rebuild_completions(self) -> None:
+        """联想词来自报警代码与 SOP 名称：代码在前（输入时最常用），名称在后。"""
+        code_items: list[str] = []
+        name_items: list[str] = []
+        seen: set[str] = set()
+        for sop in self.store.sops:
+            for code in sop.alarm_codes:
+                c = str(code).strip()
+                if c and c.casefold() not in seen:
+                    seen.add(c.casefold())
+                    code_items.append(c)
+            n = str(sop.name).strip()
+            if n and n.casefold() not in seen:
+                seen.add(n.casefold())
+                name_items.append(n)
+        self._completer_model.setStringList(code_items + name_items)
+
+    def _on_completion_activated(self, data) -> None:
+        """点选/回车选中联想条目：填入并直接执行搜索（唯一命中会直接打开）。
+
+        Qt6 的 activated 有两个重载（str / QModelIndex），这里都兼容。
+        """
+        text = data if isinstance(data, str) else ""
+        if not text and hasattr(data, "data"):
+            text = str(data.data() or "")
+        if not text:
+            return
+        self.input.setText(text)
+        self._do_search()
 
     # ---------- 正式搜索 ----------
     def _do_search(self) -> None:
@@ -301,11 +185,21 @@ class SearchPage(QWidget):
         if not found:
             self.notfound_hint.setText(
                 f"⚠ 未找到此报警：{elide(query, 60)}\n"
-                "已自动记录到“搜索记录”，请在弹窗中提交机台报错截图，方便工程师补充 SOP。")
+                "已记录到“搜索记录”；点“提交反馈”才会进入反馈记录，取消则只留搜索记录。")
             self.notfound_hint.setVisible(True)
             if rec is not None and self.isVisible():
-                dlg = ShotSubmitDialog(self.store, rec.id, query, self)
-                dlg.exec()
+                hint = ("⚠ 此报错暂无对应 SOP：\n"
+                        f"「{elide(query, 80)}」\n\n"
+                        "请提交机台报错截图（可直接粘贴、选图，或从机台截图目录一键抓取），"
+                        "工程师会根据截图尽快补充对应 SOP。")
+                dlg = FeedbackDialog(self.store, query=query, log_id=rec.id,
+                                     shot_dir=self._shot_dir(), hint=hint, parent=self)
+                if dlg.exec() == QDialog.Accepted:
+                    self.flash.flash("✔ 已提交反馈，工程师会尽快补充对应 SOP。")
+                else:
+                    # 点“取消 / 关闭”＝只当一次普通搜索：反馈记录里不留痕，
+                    # 只在搜索记录里留一条“缺少对应SOP”，方便工程师统计缺失项。
+                    self.flash.flash("已记录到搜索记录（未提交反馈）。")
             return
         if len(self._results) == 1:
             self.open_sop.emit(self._results[0][0].id)   # 唯一结果直接打开
@@ -342,11 +236,11 @@ class SearchPage(QWidget):
             self.open_sop.emit(sop_id)
 
     def _submit_feedback(self) -> None:
-        dlg = FeedbackDialog(self.input.text(), self)
+        """手动反馈入口：与“搜索无结果”弹窗同一个界面，只是不关联搜索记录。"""
+        dlg = FeedbackDialog(self.store, query=self.input.text(),
+                             shot_dir=self._shot_dir(),
+                             hint="请描述这次遇到的报警 / 故障；可附上机台截图，"
+                                  "工程师会据此补充 SOP。",
+                             parent=self)
         if dlg.exec() == QDialog.Accepted:
-            query, remark = dlg.values()
-            if not query:
-                warn(self, "提示", "请填写报警 / 故障内容。")
-                return
-            self.store.add_feedback(query, remark)
             self.flash.flash("✔ 已记录反馈，工程师会尽快补充对应 SOP。")

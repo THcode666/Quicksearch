@@ -4,6 +4,7 @@ build/
 dist/
 Data/
 selftest_report.txt
+selftest_out.txt
 *.tmp
 *.tmp/
 assets/models/

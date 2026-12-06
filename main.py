@@ -74,7 +74,8 @@ def main() -> int:
         user = getpass.getuser()
     except Exception:
         user = "default"
-    instance = SingleInstance(f"Quicksearch_{user}")
+    instance = SingleInstance(os.environ.get("QUICKSEARCH_INSTANCE_KEY")
+                              or f"Quicksearch_{user}")
 
     window = MainWindow()
     from app.icons import make_icon
@@ -97,7 +98,7 @@ def main() -> int:
             result["ok"] = window.isVisible()
 
         QTimer.singleShot(300, _check)
-        QTimer.singleShot(2000, app.quit)
+        QTimer.singleShot(2600, app.quit)
         app.exec()
         instance.shutdown()
         print("SMOKE OK" if result["ok"] else "SMOKE FAIL: window not visible")

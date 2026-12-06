@@ -175,6 +175,7 @@ class Feedback:
     status: str = STATUS_PENDING
     created_at: str = ""
     resolved_at: str = ""
+    shots: list = field(default_factory=list)   # 反馈附件截图，相对 data_dir 的路径
 
     def __post_init__(self):
         if not self.id:
@@ -194,17 +195,24 @@ class Feedback:
             status=str(d.get("status") or STATUS_PENDING),
             created_at=str(d.get("created_at") or ""),
             resolved_at=str(d.get("resolved_at") or ""),
+            shots=[str(s) for s in (d.get("shots") or [])],
         )
 
 
 @dataclass
 class SearchLog:
-    """一条搜索记录：谁在什么时候搜了什么、有没有找到 SOP、是否提交了报错截图。"""
+    """一条搜索记录：谁在什么时候搜了什么、有没有找到 SOP、是否提交了报错截图。
+
+    日志文件是**只追加**的：修改截图/删除记录都是再追加一条同 id 的新行
+    （删除时带 deleted=True），读取时按 id 去重、以最后一条为准。
+    这样既不会把归档文件里的历史行复制进活动文件，也不用改写别人正在读的文件。
+    """
     id: str = ""
     query: str = ""
     time: str = ""             # "2026-09-21 10:23:45"，日期与时间可按空格拆分显示
     found: bool = True
     shot: str = ""             # 机台报错截图，相对 data_dir 的路径（如 shots/<id>.png）
+    deleted: bool = False      # 删除标记（tombstone）
 
     def __post_init__(self):
         if not self.id:
@@ -216,13 +224,55 @@ class SearchLog:
         return asdict(self)
 
     @staticmethod
+    def _coerce_found(value) -> bool:
+        """旧版本 found 字段可能是 bool / "已搜到" / "缺少SOP" / 0.0 / "true"。"""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        text = str(value or "").strip().casefold()
+        if text in ("1", "true", "yes", "y", "ok", "found", "已搜到", "找到", "已找到", "命中"):
+            return True
+        if text in ("0", "false", "no", "n", "miss", "未找到", "缺少sop", "没有", "无"):
+            return False
+        return True     # 认不出来时按"已找到"处理，避免把记录误标成缺失
+
+    @staticmethod
     def from_dict(d: dict) -> "SearchLog":
+        """容错解析：兼容 v1.7 及更早版本可能出现的字段名/时间格式差异。
+
+        旧版本字段别名：keyword/keywords/alarm_code/code/text → query；
+        result/ok/hit/success → found；screenshot/img/image/pic → shot；
+        date + time 分开存 → 合并成 "YYYY-MM-DD HH:MM:SS"。
+        """
+        if not isinstance(d, dict):
+            d = {}
+        query = (d.get("query") or d.get("keyword") or d.get("keywords")
+                 or d.get("alarm_code") or d.get("code") or d.get("text") or "")
+        raw_time = (d.get("time") or d.get("datetime") or d.get("created_at")
+                    or d.get("ts") or d.get("date") or "")
+        if isinstance(raw_time, (int, float)) and raw_time > 1_000_000_000:
+            try:
+                raw_time = datetime.fromtimestamp(float(raw_time)).strftime("%Y-%m-%d %H:%M:%S")
+            except (OSError, ValueError, OverflowError):
+                raw_time = ""
+        raw_time = str(raw_time or "").strip()
+        date_part = str(d.get("date") or "").strip()
+        # 只有日期 + 短时间（10:23:45）时才拼；已是完整时间戳就不动
+        if date_part and raw_time and " " not in raw_time and raw_time != date_part:
+            raw_time = f"{date_part} {raw_time}"
+        elif not raw_time:
+            raw_time = date_part
+        found = SearchLog._coerce_found(d.get("found", d.get("result", d.get("ok", d.get("hit", True)))))
+        shot = (d.get("shot") or d.get("screenshot") or d.get("img")
+                or d.get("image") or d.get("pic") or "")
         return SearchLog(
             id=str(d.get("id") or new_id()),
-            query=str(d.get("query") or ""),
-            time=str(d.get("time") or ""),
-            found=bool(d.get("found", True)),
-            shot=str(d.get("shot") or ""),
+            query=str(query or ""),
+            time=raw_time,
+            found=found,
+            shot=str(shot or ""),
+            deleted=bool(d.get("deleted", False)),
         )
 
 
@@ -261,8 +311,11 @@ class Store:
         # 各数据文件的 (mtime, size) 签名缓存：文件没变就跳过重新解析（多机同步的重读代价优化）。
         # 只比 mtime 会因 Windows 时间戳粒度漏掉同一时间片内的他机写入（append 必然改变 size，
         # 双特征可关闭该竞态窗口）；哨兵 object() 保证首次必读。
-        self._sigs = {"sops": object(), "feedback": object(),"trash": object(), "versions": object(),
-                      "trash": object(), "versions": object()}
+        self._sigs: dict[str, object] = {k: object() for k in
+                                         ("sops", "feedback", "trash", "versions", "recycle")}
+        # 回收站（反馈记录 / 搜索记录删除后保留 7 天）；延迟导入避免与 recycle.py 循环引用
+        from .recycle import RecycleBin
+        self.recycle = RecycleBin(self)
         self.load_all()
 
     # ---------- 基础 ----------
@@ -314,10 +367,19 @@ class Store:
 
     def load_all(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self._migrate_searchlog()      # 老版本（searchlog.json）升级到 jsonl，必须在读日志之前
         self._load_sops()
         self._load_feedback()
         self._load_trash()
         self._load_versions()
+        # 回收站：文件被别的电脑改过才重读，顺带清理超过 7 天的条目
+        if self._changed("recycle", self.recycle.path):
+            self.recycle.reload()
+            try:
+                self.recycle.purge_expired()
+            except OSError:
+                pass
+            self._mark("recycle", self.recycle.path)
 
     # ---------- 搜索记录（JSONL 追加式：多机并发只追加不覆盖，写入 O(1)） ----------
     def _iter_searchlog_files(self) -> list[Path]:
@@ -327,55 +389,78 @@ class Store:
             files.append(self.searchlog_path)
         return files
 
+    LEGACY_SEARCHLOG_NAMES = ("searchlog.json", "search_log.json", "searchlogs.json")
+
     def _migrate_searchlog(self) -> None:
-        """旧版 searchlog.json（整份数组）→ 迁移为 searchlog.jsonl 逐行格式。"""
-        old = self.data_dir / "searchlog.json"
-        if not old.exists():
-            return
+        """老版本的整份 JSON 数组（searchlog.json）→ 迁移为追加式 searchlog.jsonl。
+
+        v1.8.1 之前这个方法定义了却**从未被调用**，所以从老版本升级上来时，
+        旧日志一直躺在那儿、新界面读不到——这里补上调用，并且做了三件事：
+          1. 认多个历史文件名（searchlog.json / search_log.json / searchlogs.json）；
+          2. 既支持 JSON 数组、也支持 {"records": [...]} 和逐行 JSONL 三种内容；
+          3. 按 id 去重后再追加，绝不重复；原文件改名 .bak 保留，不删用户数据。
+        """
+        for name in self.LEGACY_SEARCHLOG_NAMES:
+            old = self.data_dir / name
+            if not old.exists():
+                continue
+            try:
+                text = old.read_text(encoding="utf-8-sig", errors="replace")
+            except OSError:
+                continue
+            records = self._parse_legacy_records(text)
+            if records:
+                try:
+                    have = {r.id for r in self._read_jsonl_records(self.searchlog_path)}
+                    with open(self.searchlog_path, "a", encoding="utf-8") as f:
+                        for rec in records:
+                            if rec.id in have:
+                                continue
+                            have.add(rec.id)
+                            f.write(json.dumps(rec.to_dict(), ensure_ascii=False) + "\n")
+                except OSError:
+                    continue      # 写不进去就别改名，下次再试，原文件保留
+            try:
+                old.rename(old.with_name(f"{name}.bak"))
+            except OSError:
+                pass
+
+    @staticmethod
+    def _parse_legacy_records(text: str) -> list["SearchLog"]:
+        """把一个老日志文件的内容解析成 SearchLog 列表（三种格式都认）。"""
+        text = (text or "").strip()
+        if not text:
+            return []
+        raw: list = []
         try:
-            raw = load_json(old, {"version": 1, "records": []})
-            lines = [json.dumps(r, ensure_ascii=False) for r in raw.get("records", [])]
-            with open(self.searchlog_path, "a", encoding="utf-8") as f:
-                f.write("\n".join(lines) + ("\n" if lines else ""))
-            old.rename(self.data_dir / "searchlog.json.bak")
-        except Exception:
-            pass   # 迁移失败不影响软件运行，旧文件保留
+            obj = json.loads(text)
+            if isinstance(obj, list):
+                raw = obj
+            elif isinstance(obj, dict):
+                raw = (obj.get("records") or obj.get("items")
+                       or obj.get("logs") or obj.get("list") or [])
+        except json.JSONDecodeError:
+            raw = []
+            for ln in text.splitlines():
+                ln = ln.strip().rstrip(",")
+                if not ln:
+                    continue
+                try:
+                    raw.append(json.loads(ln))
+                except json.JSONDecodeError:
+                    continue
+        return [SearchLog.from_dict(d) for d in raw if isinstance(d, dict)]
 
-    def append_search_log(self, query: str, found: bool) -> SearchLog:
-        """追加一条搜索记录：单行写入、不读旧数据、多机并发互不覆盖。"""
-        rec = SearchLog(query=query.strip(), found=found, time=now_str())
-        self._rotate_searchlog_if_needed()
-        line = json.dumps(rec.to_dict(), ensure_ascii=False)
-        with open(self.searchlog_path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-        return rec
-
-    def _rotate_searchlog_if_needed(self) -> None:
-        """活动日志超限时归档改名（searchlog-<时间戳>.jsonl），新搜索写入新文件。"""
-        try:
-            if (self.searchlog_path.exists()
-                    and self.searchlog_path.stat().st_size > self.SEARCHLOG_ROTATE_BYTES):
-                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                os.replace(self.searchlog_path,
-                           self.data_dir / f"searchlog-{ts}.jsonl")
-        except OSError:
-            pass
-
-    def read_search_logs(self, limit: int = 500) -> list[SearchLog]:
-        """读取最近的记录（新→旧返回）。只解析日志尾部，记录总数再多也快。"""
-        path = self.searchlog_path
-        out: list[SearchLog] = []
+    @staticmethod
+    def _read_jsonl_records(path: Path) -> list["SearchLog"]:
+        out: list["SearchLog"] = []
         if not path.exists():
             return out
         try:
-            data = path.read_bytes()
+            text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return out
-        chunk = data[-self.SEARCHLOG_TAIL_BYTES:] if len(data) > self.SEARCHLOG_TAIL_BYTES else data
-        lines = chunk.decode("utf-8", errors="replace").splitlines()
-        if len(data) > self.SEARCHLOG_TAIL_BYTES and lines:
-            lines = lines[1:]   # 丢弃可能被截断的首行
-        for ln in reversed(lines):   # 文件顺序旧→新，倒序即新→旧
+        for ln in text.splitlines():
             ln = ln.strip()
             if not ln:
                 continue
@@ -383,29 +468,110 @@ class Store:
                 out.append(SearchLog.from_dict(json.loads(ln)))
             except Exception:
                 continue
-            if len(out) >= limit:
-                break
         return out
 
-    def count_search_logs(self) -> int:
-        """活动日志的总条数（按行数字节扫描，不解析 JSON）。"""
+    def append_search_log(self, query: str, found: bool) -> SearchLog:
+        """追加一条搜索记录：单行写入、不读旧数据、多机并发互不覆盖。"""
+        rec = SearchLog(query=query.strip(), found=found, time=now_str())
+        self._append_log_record(rec)
+        return rec
+
+    def _append_log_record(self, rec: SearchLog) -> None:
+        """搜索日志的唯一写入入口：永远只追加一行，从不改写已存在的行。"""
+        self._rotate_searchlog_if_needed()
+        line = json.dumps(rec.to_dict(), ensure_ascii=False)
+        with open(self.searchlog_path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    @staticmethod
+    def _dedupe(records: list[SearchLog]) -> list[SearchLog]:
+        """按 id 去重：后出现的行覆盖先出现的行，删除标记直接丢弃，保持旧→新顺序。
+
+        日志只追加，因此"补截图""删除"都表现为同 id 的后续行；这里统一收敛，
+        读取端就不会因为同一个 id 出现多次而重复显示/重复导出。
+        """
+        latest: dict[str, SearchLog] = {}
+        for r in records:
+            latest.pop(r.id, None)      # 重新插入到末尾，保证顺序跟随最新一次写入
+            if not r.deleted:
+                latest[r.id] = r
+        return list(latest.values())
+
+    def _rotate_searchlog_if_needed(self) -> None:
+        """活动日志超限时归档改名（searchlog-<时间戳>.jsonl），新搜索写入新文件。
+
+        同一秒内可能连续触发两次轮转（批量写入/慢盘），归档名必须保证唯一，
+        否则第二次 os.replace 会覆盖掉前一个归档文件——历史记录会被静默丢掉。
+        """
         try:
-            n = 0
-            with open(self.searchlog_path, "rb") as f:
-                while True:
-                    chunk = f.read(1 << 20)
-                    if not chunk:
-                        break
-                    n += chunk.count(b"\n")
-            return n
+            if (self.searchlog_path.exists()
+                    and self.searchlog_path.stat().st_size > self.SEARCHLOG_ROTATE_BYTES):
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                target = self.data_dir / f"searchlog-{ts}.jsonl"
+                n = 1
+                while target.exists():   # 同秒命名冲突：加序号，绝不覆盖已有归档
+                    target = self.data_dir / f"searchlog-{ts}_{n}.jsonl"
+                    n += 1
+                os.replace(self.searchlog_path, target)
+        except OSError:
+            pass
+
+    def read_search_logs(self, limit: int = 500) -> list[SearchLog]:
+        """读取最近的记录（新→旧返回）。只解析日志尾部，记录总数再多也快。"""
+        path = self.searchlog_path
+        if not path.exists():
+            return []
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return []
+        chunk = data[-self.SEARCHLOG_TAIL_BYTES:] if len(data) > self.SEARCHLOG_TAIL_BYTES else data
+        lines = chunk.decode("utf-8", errors="replace").splitlines()
+        if len(data) > self.SEARCHLOG_TAIL_BYTES and lines:
+            lines = lines[1:]   # 丢弃可能被截断的首行
+        recs: list[SearchLog] = []
+        for ln in lines:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                recs.append(SearchLog.from_dict(json.loads(ln)))
+            except Exception:
+                continue
+        recs = self._dedupe(recs)   # 旧→新（同 id 只留最后一次）
+        recs.reverse()              # 新→旧
+        return recs[:limit]
+
+    def count_search_logs(self) -> int:
+        """活动日志里的**有效记录数**（按 id 去重、不含删除标记）。
+
+        解析整份活动文件（上限 5MB 自动归档），只在“清空记录”确认这类低频操作使用，
+        所以准确优先于速度。
+        """
+        try:
+            text = self.searchlog_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return 0
+        recs: list[SearchLog] = []
+        for ln in text.splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                recs.append(SearchLog.from_dict(json.loads(ln)))
+            except Exception:
+                continue
+        return len(self._dedupe(recs))
 
     def read_all_search_logs(self) -> list[SearchLog]:
-        """全量读取（含归档文件），旧→新。导出 Excel/CSV 时使用。"""
+        """全量读取（含归档文件），旧→新，按 id 去重。导出 Excel/CSV 时使用。"""
         out: list[SearchLog] = []
         for path in self._iter_searchlog_files():
-            for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for ln in text.splitlines():
                 ln = ln.strip()
                 if not ln:
                     continue
@@ -413,10 +579,14 @@ class Store:
                     out.append(SearchLog.from_dict(json.loads(ln)))
                 except Exception:
                     continue
-        return out
+        return self._dedupe(out)
 
     def _rewrite_searchlog(self, records: list[SearchLog]) -> None:
-        """整份重写活动日志（仅删除/清空/挂截图等低频操作使用）。"""
+        """整份重写活动日志（仅“清空全部记录”这种全量操作使用）。
+
+        注意：日常的补截图/删除请走 _append_log_record()，不要用它——
+        整份重写会把已归档的历史行一并写回活动文件，导致导出时重复。
+        """
         self._rotate_searchlog_if_needed()
         tmp = self.searchlog_path.with_name(self.searchlog_path.name + ".tmp")
         with open(tmp, "w", encoding="utf-8") as f:
@@ -425,21 +595,21 @@ class Store:
         os.replace(tmp, self.searchlog_path)
 
     def set_search_log_shot(self, log_id: str, src: Path) -> str:
-        """把报错截图复制进数据目录（统一扩展名），并把该条记录的 shot 字段写回日志。"""
+        """把报错截图复制进数据目录，并给该条记录追加一行带 shot 的新版本。
+
+        追加而不是整份重写：归档文件里的历史行不会被复制进活动日志，
+        多台电脑同时补截图也不会互相覆盖。
+        """
+        rec = next((r for r in self.read_all_search_logs() if r.id == log_id), None)
+        if rec is None:
+            raise OSError(f"搜索记录不存在：{log_id}")
         shots_dir = self.data_dir / "shots"
         shots_dir.mkdir(parents=True, exist_ok=True)
         target = shots_dir / f"{log_id}{Path(src).suffix.lower() or '.png'}"
         shutil.copyfile(src, target)
         rel = f"shots/{target.name}"
-        recs = self.read_all_search_logs()
-        hit = False
-        for r in recs:
-            if r.id == log_id:
-                r.shot = rel
-                hit = True
-        if not hit:
-            raise OSError(f"搜索记录不存在：{log_id}")
-        self._rewrite_searchlog(recs)
+        rec.shot = rel
+        self._append_log_record(rec)
         return rel
 
     def search_log_shot_path(self, log_id: str | SearchLog):
@@ -455,29 +625,41 @@ class Store:
         p = self.data_dir / shot
         return p if p.exists() else None
 
-    def delete_search_log(self, log_id: str) -> None:
-        """删除单条记录（从日志文件中移除该行）。"""
-        recs = self.read_all_search_logs()
-        kept = [r for r in recs if r.id != log_id]
-        self._rewrite_searchlog(kept)
-        shot_dir = self.data_dir / "shots"
-        for suffix in (".png", ".jpg", ".jpeg", ".bmp", ".webp"):
-            p = shot_dir / f"{log_id}{suffix}"
-            if p.exists():
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
+    def delete_search_log(self, log_id: str) -> bool:
+        """删除单条记录：追加删除标记（不改写日志），并放进回收站保留 7 天。
+
+        截图文件先不删——恢复时还要用；过期清理时才真正删掉。
+        """
+        rec = next((r for r in self.read_all_search_logs() if r.id == log_id), None)
+        if rec is None:
+            return False
+        rec.deleted = True
+        self._append_log_record(rec)
+        self.recycle.add("searchlog", {**rec.to_dict(), "deleted": False})
+        return True
+
+    def restore_search_log(self, payload: dict) -> bool:
+        """从回收站恢复一条搜索记录：再追加一行 deleted=False 覆盖删除标记。"""
+        rec = SearchLog.from_dict({**payload, "deleted": False})
+        rec.deleted = False
+        self._append_log_record(rec)
+        return True
 
     def clear_search_logs(self) -> None:
-        """清空全部搜索记录（含归档与截图）。"""
+        """清空全部搜索记录（含归档）：整批放进回收站，7 天内还能恢复。
+
+        截图文件同样保留到过期清理，避免"手一抖清空、截图也没了"。
+        """
+        recs = self.read_all_search_logs()
+        if recs:
+            self.recycle.add_many("searchlog",
+                                  [{**r.to_dict(), "deleted": False} for r in recs])
         self._rewrite_searchlog([])
         for f in self.data_dir.glob("searchlog-*.jsonl"):
             try:
                 f.unlink()
             except OSError:
                 pass
-        shutil.rmtree(self.data_dir / "shots", ignore_errors=True)
 
     def reload(self) -> None:
         """从磁盘重读全部数据（多机共享时拉取其他电脑的最新内容）。"""
@@ -682,14 +864,38 @@ class Store:
         return cur
 
     # ---------- 反馈 ----------
-    def add_feedback(self, query: str, remark: str = "") -> Feedback:
-        """先读盘合并再追加：多台电脑同时提交反馈时互相保留。"""
+    def feedback_shots_dir(self, fb_id: str) -> Path:
+        return self.data_dir / "feedback_shots" / fb_id
+
+    def add_feedback(self, query: str, remark: str = "",
+                     shot_sources: list[Path] | None = None) -> Feedback:
+        """先读盘合并再追加：多台电脑同时提交反馈时互相保留。
+        shot_sources 为待附带的截图文件，会被复制进 Data/feedback_shots/<id>/。"""
         self._load_feedback(force=True)
         fb = Feedback(query=query.strip(), remark=remark.strip(), status=STATUS_PENDING,
                       created_at=now_str())
+        if shot_sources:
+            fb.shots = self._store_feedback_shots(fb.id, shot_sources)
         self.feedback.append(fb)
         self.save_feedback()
         return fb
+
+    def _store_feedback_shots(self, fb_id: str, sources: list[Path]) -> list[str]:
+        """把反馈截图复制进数据目录，返回相对 data_dir 的路径列表。"""
+        folder = self.feedback_shots_dir(fb_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        rels: list[str] = []
+        for i, src in enumerate(sources, 1):
+            ext = Path(src).suffix.lower() or ".png"
+            dst = folder / f"shot_{i:02d}{ext}"
+            if Path(src).resolve() != dst.resolve():
+                shutil.copyfile(src, dst)
+            rels.append(f"feedback_shots/{fb_id}/{dst.name}")
+        return rels
+
+    def feedback_shot_paths(self, fb: Feedback) -> list[Path]:
+        """反馈附件的实际文件路径（不存在/已移动的自动跳过）。"""
+        return [p for p in (self.data_dir / rel for rel in fb.shots) if p.exists()]
 
     def get_feedback(self, fb_id: str) -> Feedback | None:
         for f in self.feedback:
@@ -712,12 +918,58 @@ class Store:
             fb.remark = remark.strip()
             self.save_feedback()
 
-    def delete_feedback(self, fb_id: str) -> None:
+    def delete_feedback(self, fb_id: str) -> bool:
+        """删除反馈记录 → 先放进回收站（保留 7 天可恢复），图片暂不删。"""
         self._load_feedback(force=True)
+        fb = self.get_feedback(fb_id)
+        if fb is None:
+            return False
         self.feedback = [f for f in self.feedback if f.id != fb_id]
         self.save_feedback()
+        self.recycle.add("feedback", fb.to_dict())
+        return True
 
-    # ---------- 搜索记录 ----------
+    def restore_feedback(self, payload: dict) -> bool:
+        """从回收站恢复一条反馈（原 id / 状态 / 截图路径全部保留）。"""
+        self._load_feedback(force=True)
+        fb = Feedback.from_dict(payload)
+        if any(f.id == fb.id for f in self.feedback):
+            return False
+        self.feedback.append(fb)
+        self.save_feedback()
+        return True
 
+    # ---------- 回收站（反馈记录 / 搜索记录，保留 7 天） ----------
+    def recycle_entries(self) -> list[dict]:
+        self.recycle.reload()      # 共享部署：先拉取别的电脑刚删的记录
+        return self.recycle.entries()
+
+    def recycle_count(self) -> int:
+        return len(self.recycle_entries())
+
+    def restore_recycle(self, kind: str, rec_id: str) -> bool:
+        """从回收站恢复一条记录（feedback / searchlog）。"""
+        item = self.recycle.take(kind, rec_id)
+        if item is None:
+            return False
+        payload = item.get("payload") or {}
+        if kind == "feedback":
+            ok = self.restore_feedback(payload)
+        elif kind == "searchlog":
+            ok = self.restore_search_log(payload)
+        else:
+            ok = False
+        if ok:
+            self.recycle.reload()
+            return True
+        # 恢复失败（例如记录已存在）：把条目放回去，别丢
+        self.recycle.add(kind, payload)
+        return False
+
+    def purge_recycle_item(self, kind: str, rec_id: str) -> bool:
+        return self.recycle.remove(kind, rec_id)
+
+    def clear_recycle(self) -> int:
+        return self.recycle.clear()
 
 

@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QHBoxLayout
                                QVBoxLayout, QWidget)
 
 from app.store import STATUS_RESOLVED, STATUS_TEXT, Store
-from .common import FlashLabel, confirm
+from .common import FlashLabel, confirm, warn
 
 
 class RemarkDialog(QDialog):
@@ -60,6 +60,8 @@ class FeedbackPage(QWidget):
         self.resolve_btn.setObjectName("Primary")
         self.reopen_btn = QPushButton("↩ 恢复待补充")
         self.remark_btn = QPushButton("✎ 编辑备注")
+        self.shot_btn = QPushButton("🖼 查看截图")
+        self.shot_btn.setToolTip("查看产线人员提交的机台报错截图（可另存）")
         self.del_btn = QPushButton("🗑 删除记录")
         self.del_btn.setObjectName("Danger")
         self.filter_edit = QLineEdit()
@@ -74,16 +76,25 @@ class FeedbackPage(QWidget):
         bar.addWidget(self.resolve_btn)
         bar.addWidget(self.reopen_btn)
         bar.addWidget(self.remark_btn)
+        bar.addWidget(self.shot_btn)
         bar.addWidget(self.del_btn)
+        self.recycle_btn = QPushButton("♻ 回收站")
+        self.recycle_btn.setToolTip("查看被删除的反馈记录 / 搜索记录（保留 7 天，可恢复）")
+        bar.addWidget(self.recycle_btn)
         bar.addStretch(1)
-        bar.addWidget(self.count_label)
-        bar.addWidget(self.filter_edit)
-        bar.addWidget(QLabel("状态："))
-        bar.addWidget(self.status_filter)
-        bar.addWidget(self.refresh_btn)
         root.addLayout(bar)
 
-        cols = ["反馈时间", "报警 / 故障内容", "状态", "备注", "解决时间"]
+        # 第二排：统计 + 筛选（单独一行，按钮多时也不会把文字挤没）
+        bar2 = QHBoxLayout()
+        bar2.addWidget(self.count_label)
+        bar2.addStretch(1)
+        bar2.addWidget(self.filter_edit)
+        bar2.addWidget(QLabel("状态："))
+        bar2.addWidget(self.status_filter)
+        bar2.addWidget(self.refresh_btn)
+        root.addLayout(bar2)
+
+        cols = ["反馈时间", "报警 / 故障内容", "状态", "截图", "备注", "解决时间"]
         self.table = QTableWidget(0, len(cols))
         self.table.setHorizontalHeaderLabels(cols)
         self.table.verticalHeader().setVisible(False)
@@ -96,8 +107,9 @@ class FeedbackPage(QWidget):
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
         header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.Stretch)
-        header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.Stretch)
+        header.setSectionResizeMode(5, QHeaderView.ResizeToContents)
         self.table.itemDoubleClicked.connect(self._on_double_click)
         self.table.itemSelectionChanged.connect(self._set_buttons_enabled)
         root.addWidget(self.table, 1)
@@ -111,7 +123,9 @@ class FeedbackPage(QWidget):
         self.resolve_btn.clicked.connect(lambda: self._set_status(True))
         self.reopen_btn.clicked.connect(lambda: self._set_status(False))
         self.remark_btn.clicked.connect(self._edit_remark)
+        self.shot_btn.clicked.connect(self._view_shots)
         self.del_btn.clicked.connect(self._delete)
+        self.recycle_btn.clicked.connect(self._open_recycle)
         self.refresh_btn.clicked.connect(self.refresh)
         self.status_filter.currentIndexChanged.connect(self.refresh)
         self.filter_edit.textChanged.connect(self.refresh)
@@ -149,10 +163,12 @@ class FeedbackPage(QWidget):
             pending = 0
             for row, f in enumerate(shown):
                 status_color = QColor("#1e7f4f") if f.status == STATUS_RESOLVED else QColor("#b25e09")
+                shot_text = f"📎 {len(f.shots)} 张" if f.shots else "—"
                 items = [
                     QTableWidgetItem(f.created_at),
                     QTableWidgetItem(f.query),
                     QTableWidgetItem(STATUS_TEXT.get(f.status, f.status)),
+                    QTableWidgetItem(shot_text),
                     QTableWidgetItem(f.remark),
                     QTableWidgetItem(f.resolved_at),
                 ]
@@ -162,6 +178,10 @@ class FeedbackPage(QWidget):
                 f2.setBold(True)
                 items[2].setFont(f2)
                 items[2].setTextAlignment(Qt.AlignCenter)
+                items[3].setTextAlignment(Qt.AlignCenter)
+                if f.shots:
+                    items[3].setForeground(QColor("#2f6fed"))
+                items[5].setTextAlignment(Qt.AlignCenter)
                 for col, it in enumerate(items):
                     self.table.setItem(row, col, it)
                 if f.status != STATUS_RESOLVED:
@@ -185,9 +205,25 @@ class FeedbackPage(QWidget):
         return it.data(Qt.UserRole) if it else None
 
     def _set_buttons_enabled(self) -> None:
-        has = self._selected_id() is not None
+        fb = self._selected_feedback()
         for b in (self.resolve_btn, self.reopen_btn, self.remark_btn, self.del_btn):
-            b.setEnabled(has)
+            b.setEnabled(fb is not None)
+        self.shot_btn.setEnabled(bool(fb and fb.shots))
+
+    def _selected_feedback(self):
+        fb_id = self._selected_id()
+        return self.store.get_feedback(fb_id) if fb_id else None
+
+    def _view_shots(self) -> None:
+        fb = self._selected_feedback()
+        if fb is None or not fb.shots:
+            return
+        from .shot_dialog import ShotViewDialog
+        paths = self.store.feedback_shot_paths(fb)
+        if not paths:
+            warn(self, "提示", "截图文件不存在（可能已被移动或删除）。")
+            return
+        ShotViewDialog(fb.query, paths, title="反馈附件截图", parent=self).exec()
 
     def _set_status(self, resolved: bool) -> None:
         fb_id = self._selected_id()
@@ -211,14 +247,27 @@ class FeedbackPage(QWidget):
             self.flash.flash("✔ 备注已保存。")
 
     def _on_double_click(self, item) -> None:
-        self._edit_remark()
+        fb = self._selected_feedback()
+        if fb is not None and fb.shots:
+            self._view_shots()
+        else:
+            self._edit_remark()
+
+    def _open_recycle(self) -> None:
+        """回收站：反馈记录与搜索记录删除后保留 7 天，可在这里恢复。"""
+        from .recycle_dialog import RecycleDialog
+        dlg = RecycleDialog(self.store, parent=self, on_changed=self.refresh)
+        dlg.exec()
+        self.refresh()
 
     def _delete(self) -> None:
         fb_id = self._selected_id()
         if not fb_id:
             return
         fb = self.store.get_feedback(fb_id)
-        if fb and confirm(self, "删除反馈记录", f"确定删除这条反馈记录吗？\n\n「{fb.query}」"):
+        if fb and confirm(self, "删除反馈记录",
+                          f"确定删除这条反馈记录吗？\n\n「{fb.query}」\n\n"
+                          "删除后会移入「♻ 回收站」，保留 7 天，期间可随时恢复。"):
             self.store.delete_feedback(fb_id)
             self.refresh()
-            self.flash.flash("✔ 已删除记录。")
+            self.flash.flash("✔ 已移入回收站，7 天内可恢复。")
